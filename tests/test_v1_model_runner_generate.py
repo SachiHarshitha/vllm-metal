@@ -10,6 +10,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 import torch
+from vllm.config.watermarking import WatermarkConfig
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import (
@@ -43,6 +44,7 @@ from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 from vllm_metal.v1.spec_decode.gemma4_mtp import Gemma4MTPDraftSeed
 from vllm_metal.v1.spec_decode.proposer import Gemma4MTPProposer, PendingDraftTokens
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
+from vllm_metal.v1.watermark import Watermark
 
 
 class HybridRuntimeStub:
@@ -3650,6 +3652,48 @@ class TestDeferredDecodeSampleThreading:
             generator=None,
             generated_tokens=1,
         )
+
+    def _watermarked_tokens(self, *, deferred: bool, key: int) -> list[int]:
+        runner = make_stub_runner(
+            model_args={"vocab_size": 16},
+            _native_sampling_enabled=True,
+            _watermark=Watermark(WatermarkConfig(key=key, context_width=2)),
+        )
+        params = SamplingParams(temperature=1.0, seed=5, watermarking=True)
+        state = mr.RequestState([3, 1, 2], 1, params, generated_tokens=2)
+        state.watermark = runner._watermark.track(params, 1)
+        segment = PagedDecodeSegment("r0", (0,), 0, 1, (), 0, ((1,),))
+        previous = None
+        for step in range(16):
+            runner._decode_pipeline.begin_step(
+                mr.PipelineGateDecision(eligible=deferred, reason="")
+            )
+            paged_state = self._paged_state(runner, [("r0", state)])
+            paged_state.batch.paged_decode_reqs = [("r0", state)]
+            logits = np.random.default_rng(step).normal(size=(1, 1, 16))
+            runner._execute_model_state = paged_state._replace(
+                logits=mx.array(logits, dtype=mx.float32),
+                decode_segments=[segment],
+                # execute_model's decode input on a pipelined step.
+                pipeline_input_ids=runner._decode_pipeline.assemble_decode_input_ids(
+                    [segment]
+                ),
+            )
+            output = runner.sample_tokens(grammar_output=None)
+            # The engine reads a deferred output after submitting the next step.
+            if previous is not None:
+                previous.get_output()
+            previous = output if deferred else None
+        if previous is not None:
+            previous.get_output()
+        return state.token_ids
+
+    def test_deferred_watermark_draw_matches_synchronous(self) -> None:
+        """Deferred steps take each context's newest token from the device."""
+        tokens = self._watermarked_tokens(deferred=False, key=2**40 + 3)
+
+        assert self._watermarked_tokens(deferred=True, key=2**40 + 3) == tokens
+        assert self._watermarked_tokens(deferred=False, key=7) != tokens
 
     def test_sync_and_deferred_native_sampling_share_counter(self) -> None:
         """Sync/deferred transitions preserve RNG consumption and token ownership."""

@@ -395,6 +395,9 @@ class _PagedForwardState(NamedTuple):
     # forward was available (skip-sampling is decoupled from skip-projection
     # so unsupported models cannot advance seeded RNG on a discarded token).
     intermediate_only: bool = False
+    # Decode input ids gathered from the pending sample, or ``None`` when the
+    # step was not pipelined behind one.
+    pipeline_input_ids: mx.array | None = None
 
 
 class MetalModelRunner:
@@ -1815,6 +1818,7 @@ class MetalModelRunner:
             num_decode_tokens=num_decode_tokens,
             mm_prefill_deltas=mm_prefill_deltas,
             intermediate_only=intermediate_only,
+            pipeline_input_ids=pipeline_input_ids,
         )
 
     def _evaluate_pipeline_gate(
@@ -1824,7 +1828,6 @@ class MetalModelRunner:
         cached_reqs = scheduler_output.scheduled_cached_reqs
         has_prefill_phase = False
         has_mm_decode = False
-        has_watermark = False
         states_missing = False
         decode_req_ids: list[str] = []
         decode_params: list[SamplingParams] = []
@@ -1839,7 +1842,6 @@ class MetalModelRunner:
                 continue
             if state.mrope_position_delta is not None:
                 has_mm_decode = True
-            has_watermark = has_watermark or state.watermark is not None
             decode_req_ids.append(req_id)
             if state.sampling_params is not None:
                 decode_params.append(state.sampling_params)
@@ -1889,7 +1891,6 @@ class MetalModelRunner:
                     decode_params, decode_output_lengths
                 )
             ),
-            watermarked=has_watermark,
         )
         return self._decode_pipeline.evaluate_gate(capabilities, step, sampling)
 
@@ -3390,6 +3391,15 @@ class MetalModelRunner:
         logits = paged_state.logits
         assert logits is not None
         self._draft_token_ids = None
+        watermark = None
+        if self._watermark is not None:
+            # With a pending predecessor, each row's newest token is still on
+            # the device: take it from the gather that fed this step's input.
+            input_ids = paged_state.pipeline_input_ids
+            watermark = self._watermark.rows(
+                [state for _, state in decode_reqs],
+                None if input_ids is None else input_ids[0],
+            )
 
         tokens = SamplingBatch.native_sample_tokens(
             self._mask_sampling_logits(logits[0, : len(decode_reqs), :]),
@@ -3398,6 +3408,7 @@ class MetalModelRunner:
                 self._next_native_sample_key if self._native_sampling_enabled else None
             ),
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
+            watermark=watermark,
         )
         # Submit now: the token buffer is scheduled right after this step's
         # forward and ahead of the next step's encode, so the deferred

@@ -97,10 +97,11 @@ Requests are marked as on vLLM: `watermarking: false` opts a request out
 unless `enforce` is set, and greedy (temperature 0) requests are not marked.
 Marked tokens are drawn in the native sampler and in the torch fallback
 (penalties, sample logprobs, structured output, `logit_bias`), so every path
-that samples them applies the watermark. Steps with a marked request use the
-synchronous sample path instead of the decode pipeline. The PyTorch MPS
-backend, `dual_key_gumbel`, speculative decoding, pipeline and data
-parallelism, and pooling and diffusion models are rejected at startup.
+that samples them applies the watermark. The decode pipeline keeps marked
+requests: a deferred step takes each context's newest token from the previous
+step's tokens on the device. The PyTorch MPS backend, `dual_key_gumbel`,
+speculative decoding, pipeline and data parallelism, and pooling and diffusion
+models are rejected at startup.
 
 ## Speculative Decoding
 
