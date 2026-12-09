@@ -49,6 +49,7 @@ _CLEAN_STEP_KWARGS = {
 _GREEDY_SAMPLING_KWARGS = {
     "native_greedy": True,
     "native_random": False,
+    "watermarked": False,
 }
 
 
@@ -211,6 +212,7 @@ class TestGate:
         ("flag", "value", "reason"),
         [
             ("native_greedy", False, "non-native sampling"),
+            ("watermarked", True, "watermarked request"),
         ],
     )
     def test_each_sampling_blocker_rejects_with_its_reason(self, flag, value, reason):

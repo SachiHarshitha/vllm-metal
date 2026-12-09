@@ -10,6 +10,7 @@
 #     token combining, and thinking-budget hook are omitted (unused on Metal).
 #   * imports regrouped by the repo formatter.
 #   * specific-token gathering also accepts tensor indices from mixed batches.
+#   * sample() hands sampling_metadata.watermark to the top-k/top-p sampler.
 """A layer that samples the next tokens from the model's outputs."""
 
 from collections.abc import Mapping
@@ -292,6 +293,7 @@ class Sampler(nn.Module):
             sampling_metadata.generators,
             sampling_metadata.top_k,
             sampling_metadata.top_p,
+            sampling_metadata.watermark,
         )
 
         if greedy_sampled is None:

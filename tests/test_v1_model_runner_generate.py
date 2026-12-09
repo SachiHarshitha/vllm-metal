@@ -231,6 +231,7 @@ class TestV1MetalModelRunnerGenerate:
             speculative_config=None,
             num_speculative_tokens=0,
             load_config=SimpleNamespace(download_dir=None),
+            watermark_config=None,
         )
 
     @pytest.mark.parametrize(

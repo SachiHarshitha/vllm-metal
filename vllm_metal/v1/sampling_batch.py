@@ -7,7 +7,7 @@ Pure functions: logits in, token IDs out.  No model runner state accessed.
 import hashlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import mlx.core as mx
 import numpy as np
@@ -30,8 +30,31 @@ from vllm_metal.v1.sampling.builtin_logits_processors import (
 )
 from vllm_metal.v1.sampling.torch_utils import make_tensor_with_pad
 
+if TYPE_CHECKING:
+    from vllm_metal.v1.watermark import WatermarkRows
+
 GREEDY_TEMPERATURE_EPS = 1e-5
 _EMPTY_LOGITSPROCS = LogitsProcessors()
+
+
+def is_watermarked(sampling_params: SamplingParams) -> bool:
+    """Whether vLLM's watermark applies: requested and not greedy."""
+    # vLLM raises 0 < T < 0.01 to 0.01, so this matches its T != 0.
+    return (
+        bool(sampling_params.watermarking)
+        and sampling_params.temperature >= GREEDY_TEMPERATURE_EPS
+    )
+
+
+def _require_watermark_rows(
+    sampling_params_list: Sequence[SamplingParams],
+    watermark: "WatermarkRows | None",
+) -> None:
+    if watermark is None and any(map(is_watermarked, sampling_params_list)):
+        raise RuntimeError(
+            "A watermarked request reached the sampler without watermark "
+            "inputs; refusing to sample it unmarked."
+        )
 
 
 @dataclass(frozen=True)
@@ -59,8 +82,10 @@ class SamplingBatch:
         *,
         vocab_size: int,
         generators: dict[int, torch.Generator] | None = None,
+        watermark: "WatermarkRows | None" = None,
     ) -> None:
         batch_size = len(sampling_params_list)
+        _require_watermark_rows(sampling_params_list, watermark)
         if len(prompt_token_id_lists) != batch_size:
             raise ValueError(
                 "Expected prompt token ids for each request in the batch "
@@ -79,6 +104,7 @@ class SamplingBatch:
         self.output_token_id_lists = list(output_token_id_lists)
         self.vocab_size = vocab_size
         self.generators = {} if generators is None else generators
+        self.watermark = watermark
         self.all_greedy = all(
             sampling_params.temperature < GREEDY_TEMPERATURE_EPS
             for sampling_params in self.sampling_params_list
@@ -270,12 +296,13 @@ class SamplingBatch:
         *,
         next_native_rng_key: Callable[[], mx.array] | None,
         output_lengths: Sequence[int],
+        watermark: "WatermarkRows | None" = None,
     ) -> mx.array:
         """Build the lazy native token graph from vocabulary-width logits.
 
         ``output_lengths`` holds the tokens already generated per row. Each
         seeded row draws from :func:`native_sampling_key` instead of the shared
-        step key.
+        step key. Rows keyed in ``watermark`` draw vLLM's watermark instead.
 
         The caller owns evaluation and RNG state.
         ``next_native_rng_key`` advances the engine counter only when an unseeded
@@ -283,6 +310,7 @@ class SamplingBatch:
         Raises on batches neither native path admits — the caller must not
         let those reach here.
         """
+        _require_watermark_rows(sampling_params_list, watermark)
         if cls.params_allow_native_greedy(sampling_params_list, output_lengths):
             return mlx_greedy_tokens(logits_2d)
         random_eligible = cls.params_allow_native_random(
@@ -304,6 +332,7 @@ class SamplingBatch:
                 sampling_params_list,
                 next_native_rng_key() if needs_engine_key else None,
                 row_keys=row_keys,
+                watermark=watermark,
             )
         key_state = "live" if next_native_rng_key is not None else "absent"
         raise RuntimeError(
@@ -361,6 +390,7 @@ class SamplingBatch:
         key: mx.array | None,
         *,
         row_keys: Sequence[mx.array | None] | None = None,
+        watermark: "WatermarkRows | None" = None,
     ) -> mx.array:
         """Lazy per-row temperature/top-k/top-p/min-p token ids.
 
@@ -376,6 +406,8 @@ class SamplingBatch:
         reproducible only for a fixed request schedule.
         ``key`` may be ``None`` if no unseeded row needs a random draw.
         Greedy rows use zero temperature and break ties by vocabulary ID.
+        Rows keyed in ``watermark`` draw vLLM's watermark from the same
+        filtered logits.
         """
         vocab_size = logits_2d.shape[1]
         temperatures: list[float] = []
@@ -421,11 +453,18 @@ class SamplingBatch:
             temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
         else:
             values = logits_2d
+        if watermark is None:
+            return get_ops().gumbel_sample(
+                values, seeds, positions, mx.array(temperatures, dtype=mx.float32)
+            )
         return get_ops().gumbel_sample(
             values,
             seeds,
             positions,
             mx.array(temperatures, dtype=mx.float32),
+            contexts=watermark.contexts,
+            keyed=watermark.keyed,
+            watermark_key=watermark.key,
         )
 
     def _make_temperature(self) -> torch.Tensor | None:
@@ -712,6 +751,7 @@ class SamplingBatch:
             bad_words_token_ids=self._make_bad_words_token_ids(),
             logitsprocs=self._make_logitsprocs(),
             logprob_token_ids=logprob_token_ids,
+            watermark=self.watermark,
         )
 
 
@@ -801,6 +841,7 @@ def sample_from_logits(
             batch.sampling_params_list,
             next_native_rng_key=next_native_rng_key,
             output_lengths=batch.output_lengths,
+            watermark=batch.watermark,
         )
         mx.eval(tokens)
         return _SamplingResult(tokens.tolist())
@@ -828,6 +869,7 @@ def sample_decode_tokens(
     *,
     vocab_size: int,
     next_native_rng_key: Callable[[], mx.array] | None = None,
+    watermark: "WatermarkRows | None" = None,
 ) -> _SamplingResult:
     """Sample one token per decode request from evaluated logits.
 
@@ -837,6 +879,7 @@ def sample_decode_tokens(
         num_decode: Number of decode requests (prefix of the token dimension).
         sampler: vLLM Sampler instance.
         vocab_size: Model vocabulary size.
+        watermark: Watermark inputs, one row per decode request.
     Returns:
         Sampled token IDs and optional logprobs, one row per decode request.
     """
@@ -864,6 +907,7 @@ def sample_decode_tokens(
         output_tokens_list,
         vocab_size=vocab_size,
         generators=generators,
+        watermark=watermark,
     )
     return sample_from_logits(
         decode_logits, batch, sampler, next_native_rng_key=next_native_rng_key
@@ -879,6 +923,7 @@ def sample_prefill_tokens(
     *,
     vocab_size: int,
     next_native_rng_key: Callable[[], mx.array] | None = None,
+    watermark: "WatermarkRows | None" = None,
 ) -> _SamplingResult:
     """Sample from the last logit position of each completed prefill.
 
@@ -889,6 +934,7 @@ def sample_prefill_tokens(
         num_decode: Number of decode requests (offset into cu_seqlens).
         sampler: vLLM Sampler instance.
         vocab_size: Model vocabulary size.
+        watermark: Watermark inputs aligned to ``prefill_reqs``.
     Returns:
         Sampled token IDs and optional logprobs, aligned to ``prefill_reqs``.
         Intermediate chunks have an unused zero token placeholder; they must
@@ -926,6 +972,11 @@ def sample_prefill_tokens(
             for j, pr in enumerate(final_reqs)
             if pr.generator is not None
         },
+        watermark=(
+            watermark.take(final_indices)
+            if watermark is not None and len(final_reqs) != len(prefill_reqs)
+            else watermark
+        ),
     )
     result = sample_from_logits(
         last_logits, batch, sampler, next_native_rng_key=next_native_rng_key

@@ -813,6 +813,7 @@ class TestMetalPlatform:
             ({"moe_offload", "pp"}, "MoE expert offloading with pipeline"),
             ({"turboquant", "diffusion"}, "TurboQuant with diffusion"),
             ({"masked", "diffusion"}, "masked token ids with diffusion"),
+            ({"watermark", "mps"}, "watermarking with the PyTorch MPS"),
         ],
         ids=lambda value: "+".join(sorted(value)) if isinstance(value, set) else None,
     )
@@ -840,6 +841,8 @@ class TestMetalPlatform:
                 else None
             ),
         )
+        if "watermark" in modes:
+            vllm_config.watermark_config = WatermarkConfig(key=0)
         if "turboquant" in modes:
             vllm_config.additional_config = {"turboquant": True}
         if "moe_offload" in modes:
@@ -916,16 +919,49 @@ class TestMetalPlatform:
         with pytest.raises(NotImplementedError, match=f"Metal does not support {flag}"):
             MetalPlatform.check_and_update_config(config)
 
-    @pytest.mark.parametrize("backend", ["mlx", "mps"])
-    def test_metal_rejects_watermarking(
-        self, monkeypatch: pytest.MonkeyPatch, backend: str
+    def test_mlx_accepts_gumbel_watermarking(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+
+        VllmConfig(watermark_config=WatermarkConfig(key=0))
+
+    @pytest.mark.parametrize(
+        ("change", "error"),
+        [
+            ({"algorithm": "dual_key_gumbel"}, "algorithm='dual_key_gumbel'"),
+            ({"prf": "chacha20"}, "prf='chacha20'"),
+            (
+                {
+                    "speculative_config": SimpleNamespace(
+                        method="ngram", custom_method=None, num_speculative_tokens=3
+                    )
+                },
+                "speculative decoding",
+            ),
+        ],
+    )
+    def test_mlx_rejects_watermarking_it_cannot_draw(
+        self, monkeypatch: pytest.MonkeyPatch, change: dict, error: str
+    ) -> None:
+        """These configs would answer unmarked or with a mark vLLM's detector
+        does not know."""
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        watermark_config = WatermarkConfig(
+            key=0, algorithm=change.get("algorithm", "gumbel")
+        )
+        if "prf" in change:
+            # vLLM 0.35 defines only "philox"; a later PRF would mis-key.
+            watermark_config.prf = change["prf"]
+        config = self._platform_config(
+            speculative_config=change.get("speculative_config")
+        )
+        config.watermark_config = watermark_config
 
         with pytest.raises(
-            NotImplementedError, match="watermark_config is not supported on Metal"
+            NotImplementedError, match=re.escape(f"watermarking with {error}")
         ):
-            VllmConfig(watermark_config=WatermarkConfig(key=0))
+            MetalPlatform.check_and_update_config(config)
 
     @pytest.mark.parametrize("quantization", ["fp8", "fp8_per_tensor", "mxfp4"])
     def test_mlx_rejects_online_quantization(self, monkeypatch, quantization):

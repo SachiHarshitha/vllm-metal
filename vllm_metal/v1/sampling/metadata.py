@@ -5,14 +5,19 @@
 # which vllm-project/vllm#63373 removes. Local modifications:
 #   * LogitsProcessors type comes from vllm_metal.v1.logits_processors.
 #   * Unused spec_token_ids and thinking_budget_state_holder fields omitted.
+#   * watermark holds the rows the top-k/top-p sampler redraws keyed.
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
 from vllm_metal.v1.logits_processors import LogitsProcessors
+
+if TYPE_CHECKING:
+    from vllm_metal.v1.watermark import WatermarkRows
 
 
 @dataclass
@@ -51,3 +56,5 @@ class SamplingMetadata:
     # When set, logprobs are computed only for these token IDs using gather
     # req_index -> list of token IDs to get logprobs for
     logprob_token_ids: dict[int, list[int]] | None = None
+
+    watermark: WatermarkRows | None = None

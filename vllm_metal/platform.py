@@ -641,8 +641,6 @@ class MetalPlatform(Platform):
             raise NotImplementedError(
                 "Metal MLX does not support async_scheduling_depth > 2."
             )
-        if vllm_config.watermark_config is not None:
-            raise NotImplementedError("watermark_config is not supported on Metal.")
 
         add = vllm_config.additional_config
         if isinstance(add, dict) and DSPARK_DRAFT_QUANTIZATION_KEY in add:
@@ -693,6 +691,7 @@ class MetalPlatform(Platform):
             cls._check_sleep_mode_config(vllm_config)
         if Mode.MOE_OFFLOAD in modes:
             cls._check_moe_expert_offload_config(vllm_config)
+        cls._check_watermark_config(vllm_config)
 
         # Set worker class for Metal
         # vLLM-Omni builds diffusion-stage configs before attaching a model.
@@ -1133,6 +1132,27 @@ class MetalPlatform(Platform):
             raise NotImplementedError(
                 "Sleep mode on Metal does not support speculative decoding with "
                 f"method={speculative_config.method!r}."
+            )
+
+    @classmethod
+    def _check_watermark_config(cls, vllm_config: "VllmConfig") -> None:
+        """The generate runner draws vLLM's ``gumbel`` watermark with the Philox
+        PRF on its native and torch sampling paths. Draft tokens are sampled
+        elsewhere and would come out unmarked.
+        """
+        watermark_config = vllm_config.watermark_config
+        if watermark_config is None:
+            return
+        unsupported = None
+        if watermark_config.algorithm != "gumbel":
+            unsupported = f"algorithm={watermark_config.algorithm!r}"
+        elif watermark_config.prf != "philox":
+            unsupported = f"prf={watermark_config.prf!r}"
+        elif vllm_config.speculative_config is not None:
+            unsupported = "speculative decoding"
+        if unsupported is not None:
+            raise NotImplementedError(
+                f"Metal does not support watermarking with {unsupported}."
             )
 
     @classmethod

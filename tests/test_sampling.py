@@ -7,13 +7,17 @@ import mlx.core as mx
 import numpy as np
 import pytest
 import torch
+from vllm.config.watermarking import WatermarkConfig
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.outputs import LogprobsLists
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+from vllm.v1.worker.gpu.sample.watermark import repeated_context_mask
 
 from tests.stub_runner import make_stub_runner
+from tests.test_native_sampling import vllm_watermark_tokens
 from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1 import sampling_batch
 from vllm_metal.v1.logits_processors import LogitsProcessors
@@ -30,6 +34,7 @@ from vllm_metal.v1.sampling_batch import (
     sample_decode_tokens,
     sample_from_logits,
 )
+from vllm_metal.v1.watermark import Watermark
 
 VOCAB_SIZE = 1024
 MAX_NUM_PROMPT_TOKENS = 64
@@ -1268,6 +1273,151 @@ class TestV1SamplingBatch:
         assert completion_output.logprobs is not None
         assert completion_output.logprobs[0] is not None
         assert completion_output.logprobs[0][7].logprob == pytest.approx(-0.1)
+
+
+class TestWatermarkSampling:
+    """The runner's watermark rows against vLLM's contexts and keyed draw."""
+
+    @pytest.mark.parametrize("scope", ["none", "single_turn", "all"])
+    @pytest.mark.parametrize(("width", "max_history"), [(1, 3), (3, None), (4, 5)])
+    def test_rows_key_the_contexts_vllm_keys(self, scope, width, max_history) -> None:
+        rng = np.random.default_rng(width)
+        prompt = rng.integers(0, 3, 6).tolist()
+        watermark = Watermark(
+            WatermarkConfig(
+                key=7,
+                context_width=width,
+                deduplicate_contexts=scope,
+                deduplicate_contexts_max_history=max_history,
+            )
+        )
+        params = SamplingParams(temperature=1.0, watermarking=True)
+        state = RequestState(list(prompt), len(prompt), params)
+        state.watermark = watermark.track(params, len(prompt))
+        for step, token in enumerate(rng.integers(0, 3, 40).tolist()):
+            if step == 20:
+                # Readmission after preemption rebuilds the windows.
+                state.watermark = watermark.track(params, len(prompt))
+            rows = watermark.rows([state])
+            assert rows is not None
+            total = len(state.token_ids)
+            history = torch.tensor([state.token_ids])
+            positions = torch.arange(total - width, total)
+            contexts = torch.where(positions >= len(prompt), history[0, positions], -1)
+            repeated = scope != "none" and bool(
+                repeated_context_mask(
+                    history,
+                    torch.tensor([0]),
+                    torch.tensor([len(prompt)]),
+                    torch.tensor([total]),
+                    contexts[None],
+                    max_history,
+                    include_prompt=scope == "all",
+                    skip_partial_context=scope == "all",
+                )[0]
+            )
+            keyed = bool((contexts >= 0).all()) and not repeated
+            assert rows.keyed.tolist() == [keyed], step
+            if keyed:
+                assert rows.contexts.tolist() == [contexts.tolist()]
+            state.token_ids.append(token)
+
+    @pytest.mark.parametrize("path", ["native", "torch"])
+    def test_keyed_rows_draw_vllm_watermark(self, path: str) -> None:
+        key, width = 2**63 + 5, 4
+        watermark = Watermark(WatermarkConfig(key=key, context_width=width))
+        logprobs = 1 if path == "torch" else None
+        params = [
+            SamplingParams(temperature=0.7, top_k=20, seed=3, watermarking=True),
+            SamplingParams(
+                temperature=1.0, top_p=0.9, watermarking=True, logprobs=logprobs
+            ),
+            SamplingParams(temperature=1.0, watermarking=False),
+            SamplingParams(temperature=0.0, watermarking=True),
+        ]
+        rng = np.random.default_rng(0)
+        states = []
+        for sp in params:
+            state = RequestState(rng.integers(0, VOCAB_SIZE, 12).tolist(), 4, sp)
+            state.watermark = watermark.track(sp, 4)
+            states.append(state)
+        logits = mx.array(rng.normal(size=(4, VOCAB_SIZE)).astype(np.float32))
+        batch = SamplingBatch(
+            params,
+            [state.token_ids[:4] for state in states],
+            [state.token_ids[4:] for state in states],
+            vocab_size=VOCAB_SIZE,
+            watermark=watermark.rows(states),
+        )
+
+        # vLLM draws keyed rows from the logits after temperature, top-k and top-p.
+        filtered = apply_top_k_top_p(
+            torch.from_numpy(np.array(logits[:2])) / torch.tensor([[0.7], [1.0]]),
+            torch.tensor([20, VOCAB_SIZE]),
+            torch.tensor([1.0, 0.9]),
+        )
+        expected = vllm_watermark_tokens(
+            key,
+            filtered.numpy(),
+            [state.token_ids[-width:] for state in states[:2]],
+        )
+        greedy = mx.argmax(logits[3]).item()
+
+        # The torch path rewrites the logits it bridges, so expect first.
+        result = sample_from_logits(
+            logits,
+            batch,
+            Sampler(),
+            next_native_rng_key=(lambda: mx.random.key(0))
+            if path == "native"
+            else None,
+        )
+
+        assert result.token_ids[:2] == expected
+        assert result.token_ids[3] == greedy
+        if path == "torch":
+            assert result.logprobs is not None
+            assert result.logprobs.logprob_token_ids[:, 0].tolist() == result.token_ids
+
+    def test_resumed_prefill_draws_watermark(self) -> None:
+        watermark = Watermark(WatermarkConfig(key=11))
+        params = SamplingParams(temperature=1.0, watermarking=True)
+        fresh = RequestState([1, 2, 3], 3, params)
+        resumed = RequestState([1, 2, 3, 9, 8, 7, 6, 5], 3, params)
+        for state in (fresh, resumed):
+            state.watermark = watermark.track(params, 3)
+        requests = [
+            PrefillRequest("p0", [3], params, [[0]], None, None, 2, None),
+            PrefillRequest("p1", [5], params, [[1]], None, 3, 7, None),
+        ]
+        logits = mx.array(np.random.default_rng(1).normal(size=(1, 2, VOCAB_SIZE)))
+
+        result = sampling_batch.sample_prefill_tokens(
+            logits.astype(mx.float32),
+            requests,
+            cu_seqlens=[0, 1, 2],
+            num_decode=0,
+            sampler=Sampler(),
+            vocab_size=VOCAB_SIZE,
+            next_native_rng_key=lambda: mx.random.key(0),
+            watermark=watermark.rows([fresh, resumed]),
+        )
+
+        assert result.token_ids[1:] == vllm_watermark_tokens(
+            11, logits[0, 1:].astype(mx.float32), [[8, 7, 6, 5]]
+        )
+
+    def test_watermarked_rows_need_watermark_inputs(self) -> None:
+        params = [SamplingParams(temperature=1.0, watermarking=True)]
+        with pytest.raises(RuntimeError, match="refusing to sample it unmarked"):
+            SamplingBatch(params, [[1]], [[]], vocab_size=VOCAB_SIZE)
+        with pytest.raises(RuntimeError, match="refusing to sample it unmarked"):
+            SamplingBatch.native_sample_tokens(
+                mx.zeros((1, VOCAB_SIZE)),
+                params,
+                next_native_rng_key=lambda: mx.random.key(0),
+                output_lengths=[0],
+            )
 
 
 class TestV1PenaltyTokenAccounting:
