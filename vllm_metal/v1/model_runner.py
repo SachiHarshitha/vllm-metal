@@ -138,6 +138,7 @@ from vllm_metal.v1.spec_decode import (
     SpeculativeDecodeController,
 )
 from vllm_metal.v1.structured_output import MetalStructuredOutputApplier
+from vllm_metal.v1.watermark import ContextWindows, Watermark, WatermarkRows
 
 if TYPE_CHECKING:
     from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
@@ -188,6 +189,8 @@ class RequestState:
     # boundary instead of self-tracking it, so a cache hit shared across
     # requests skips re-ingest for the draft's KV too (#482).
     num_computed_tokens: int = 0
+    # History windows of a watermarked request, rebuilt on readmission.
+    watermark: ContextWindows | None = None
 
 
 @dataclass
@@ -443,6 +446,11 @@ class MetalModelRunner:
         # vLLM Sampler for token sampling with temperature, top_k, top_p support.
         # It takes the configured logprobs mode, as vLLM's GPU runner does.
         self._sampler = Sampler(logprobs_mode=self.model_config.logprobs_mode)
+        self._watermark = (
+            None
+            if vllm_config.watermark_config is None
+            else Watermark(vllm_config.watermark_config)
+        )
 
         self._draft_token_ids: DraftTokenIds | None = None
         # KV connector driver, built by register_kv_connector_caches.
@@ -1822,6 +1830,7 @@ class MetalModelRunner:
         cached_reqs = scheduler_output.scheduled_cached_reqs
         has_prefill_phase = False
         has_mm_decode = False
+        has_watermark = False
         states_missing = False
         decode_req_ids: list[str] = []
         decode_params: list[SamplingParams] = []
@@ -1836,6 +1845,7 @@ class MetalModelRunner:
                 continue
             if state.mrope_position_delta is not None:
                 has_mm_decode = True
+            has_watermark = has_watermark or state.watermark is not None
             decode_req_ids.append(req_id)
             if state.sampling_params is not None:
                 decode_params.append(state.sampling_params)
@@ -1890,8 +1900,12 @@ class MetalModelRunner:
                     decode_params, decode_output_lengths
                 )
             ),
+            watermarked=has_watermark,
         )
         return self._decode_pipeline.evaluate_gate(capabilities, step, sampling)
+
+    def _watermark_rows(self, states: Sequence[RequestState]) -> WatermarkRows | None:
+        return None if self._watermark is None else self._watermark.rows(states)
 
     def _next_native_sample_key(self) -> mx.array:
         """Derive a fresh key without retaining a lazy MLX RNG dependency.
@@ -2106,6 +2120,7 @@ class MetalModelRunner:
                 self._sampler,
                 vocab_size=vocab_size,
                 next_native_rng_key=next_native_rng_key,
+                watermark=self._watermark_rows([state for _, state in decode_reqs]),
             )
             decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
             decode_logprobs = decode_result.logprobs
@@ -2117,6 +2132,9 @@ class MetalModelRunner:
             self._sampler,
             vocab_size=vocab_size,
             next_native_rng_key=next_native_rng_key,
+            watermark=self._watermark_rows(
+                [self._request_states[pr.req_id] for pr in prefill_reqs]
+            ),
         )
 
         # ---- update decode state ----
@@ -2837,6 +2855,11 @@ class MetalModelRunner:
             lora_id=_lora_id_from_request_data(new_req),
             mrope_position_delta=mrope_position_delta,
             num_computed_tokens=new_req.num_computed_tokens,
+            watermark=(
+                None
+                if self._watermark is None
+                else self._watermark.track(sampling_params, new_req.prompt_len)
+            ),
         )
         # generated_tokens stays zero until prefill completes, including when
         # replaying committed outputs, so cached chunks keep taking prefill.

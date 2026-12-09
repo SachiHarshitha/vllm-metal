@@ -614,8 +614,7 @@ class MetalPlatform(Platform):
             raise NotImplementedError(
                 "Metal MLX does not support async_scheduling_depth > 2."
             )
-        if vllm_config.watermark_config is not None:
-            raise NotImplementedError("watermark_config is not supported on Metal.")
+        cls._check_watermark_config(vllm_config, backend)
 
         add = vllm_config.additional_config
         if isinstance(add, dict) and DSPARK_DRAFT_QUANTIZATION_KEY in add:
@@ -1096,6 +1095,10 @@ class MetalPlatform(Platform):
                 )
 
         if serves_stt_model:
+            if vllm_config.watermark_config is not None:
+                raise NotImplementedError(
+                    "Watermarking on Metal does not support speech-to-text models."
+                )
             if model_config.enable_sleep_mode:
                 raise NotImplementedError(
                     "Sleep mode is not supported for speech-to-text models on Metal."
@@ -1223,6 +1226,31 @@ class MetalPlatform(Platform):
             )
 
     @classmethod
+    def _check_watermark_config(cls, vllm_config: "VllmConfig", backend: str) -> None:
+        """The MLX generation runner draws vLLM's ``gumbel`` watermark with the
+        Philox PRF on its native and torch sampling paths. Runners and draft
+        tokens that sample elsewhere would answer unmarked, so they are
+        refused here, before the model is resolved. Speech-to-text and
+        diffusion models are refused where they are detected.
+        """
+        watermark_config = vllm_config.watermark_config
+        if watermark_config is None:
+            return
+        unsupported = None
+        if backend != "mlx":
+            unsupported = f"VLLM_METAL_BACKEND={backend!r}"
+        elif watermark_config.algorithm != "gumbel":
+            unsupported = f"algorithm={watermark_config.algorithm!r}"
+        elif watermark_config.prf != "philox":
+            unsupported = f"prf={watermark_config.prf!r}"
+        elif vllm_config.speculative_config is not None:
+            unsupported = "speculative decoding"
+        if unsupported is not None:
+            raise NotImplementedError(
+                f"Watermarking on Metal does not support {unsupported}."
+            )
+
+    @classmethod
     def _check_diffusion_config(cls, vllm_config: "VllmConfig") -> None:
         """Constrain a block-diffusion LM to what ``DiffusionGemmaRuntime`` serves.
 
@@ -1267,6 +1295,10 @@ class MetalPlatform(Platform):
         if vllm_config.lora_config is not None:
             raise NotImplementedError(
                 "LoRA is not supported with diffusion models on Metal."
+            )
+        if vllm_config.watermark_config is not None:
+            raise NotImplementedError(
+                "Watermarking on Metal does not support diffusion models."
             )
         # The decoder's bidirectional canvas needs the mm_prefix kernel or the
         # recompute, and neither reads a TurboQuant cache: the first denoising

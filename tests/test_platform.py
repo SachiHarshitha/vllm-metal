@@ -887,16 +887,72 @@ class TestMetalPlatform:
         with pytest.raises(NotImplementedError, match=f"Metal does not support {flag}"):
             MetalPlatform.check_and_update_config(config)
 
-    @pytest.mark.parametrize("backend", ["mlx", "mps"])
-    def test_metal_rejects_watermarking(
-        self, monkeypatch: pytest.MonkeyPatch, backend: str
+    @pytest.mark.parametrize(
+        ("backend", "error"),
+        [("mlx", None), ("mps", "VLLM_METAL_BACKEND='mps'")],
+    )
+    def test_watermarking_runs_on_mlx_only(
+        self, monkeypatch: pytest.MonkeyPatch, backend: str, error: str | None
     ) -> None:
         monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
 
-        with pytest.raises(
-            NotImplementedError, match="watermark_config is not supported on Metal"
-        ):
+        if error is None:
             VllmConfig(watermark_config=WatermarkConfig(key=0))
+            return
+        with pytest.raises(NotImplementedError, match=re.escape(error)):
+            VllmConfig(watermark_config=WatermarkConfig(key=0))
+
+    @pytest.mark.parametrize(
+        ("backend", "change", "error"),
+        [
+            ("mps", {}, "VLLM_METAL_BACKEND='mps'"),
+            ("mlx", {"algorithm": "dual_key_gumbel"}, "algorithm='dual_key_gumbel'"),
+            ("mlx", {"prf": "chacha20"}, "prf='chacha20'"),
+            ("mlx", {"speculative_config": SimpleNamespace()}, "speculative decoding"),
+        ],
+    )
+    def test_watermark_config_is_refused_before_model_resolution(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        backend: str,
+        change: dict,
+        error: str,
+    ) -> None:
+        """Configs whose tokens skip the MLX watermark draw fail before the
+        model is resolved, which may download it."""
+        monkeypatch.setenv("VLLM_METAL_BACKEND", backend)
+
+        def resolve(*args, **kwargs):
+            raise AssertionError("resolved the model before the watermark check")
+
+        monkeypatch.setattr("vllm_metal.utils.get_model_download_path", resolve)
+        watermark_config = WatermarkConfig(
+            key=0, algorithm=change.get("algorithm", "gumbel")
+        )
+        if "prf" in change:
+            # vLLM 0.35 defines only "philox"; a later PRF would mis-key.
+            watermark_config.prf = change["prf"]
+        config = self._platform_config(
+            model_config=SimpleNamespace(model="org/model"),
+            speculative_config=change.get("speculative_config"),
+        )
+        config.watermark_config = watermark_config
+
+        with pytest.raises(NotImplementedError, match=re.escape(error)):
+            MetalPlatform.check_and_update_config(config)
+
+    def test_watermarking_rejected_for_stt(self, monkeypatch) -> None:
+        """The speech-to-text runner samples without the watermark."""
+        monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")
+        self._patch_stt_resolution(monkeypatch, is_stt=True)
+        config = self._detection_platform_config()
+        config.watermark_config = WatermarkConfig(key=0)
+
+        with pytest.raises(
+            NotImplementedError,
+            match="Watermarking on Metal does not support speech-to-text models",
+        ):
+            MetalPlatform.check_and_update_config(config)
 
     def test_mlx_rejects_masked_token_ids(self, monkeypatch) -> None:
         monkeypatch.setenv("VLLM_METAL_BACKEND", "mlx")

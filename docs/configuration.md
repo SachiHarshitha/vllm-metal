@@ -81,6 +81,22 @@ depths are rejected. `--masked-token-ids` is not supported on MLX.
 For MLX text generation, set `--max-logprobs -1` to allow full-vocabulary
 output logprobs (`logprobs=-1`). Diffusion models reject this request.
 
+## Watermarking
+
+The MLX backend applies vLLM's `gumbel` text watermark to generated text when
+the engine starts with `--watermark-config`. Pass the key in a file readable
+only by the server, for example
+`--watermark-config '{"key_file": "/run/secrets/watermark-key"}'`; vLLM reads
+it once at startup, and a missing or malformed file stops the startup.
+Requests are marked as on vLLM: `watermarking: false` opts a request out
+unless `enforce` is set, and greedy (temperature 0) requests are not marked.
+Marked tokens are drawn in the native sampler and in the torch fallback
+(penalties, sample logprobs, structured output, `logit_bias`), so every path
+that samples them applies the watermark. Steps with a marked request use the
+synchronous sample path instead of the decode pipeline. The PyTorch MPS
+backend, `dual_key_gumbel`, speculative decoding, speech-to-text and
+diffusion models are rejected at startup.
+
 ## Speculative Decoding
 
 Pass `--speculative-config` with a JSON object to enable speculative decoding.

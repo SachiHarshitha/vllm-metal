@@ -9,6 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from vllm.config.watermarking import WatermarkConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData
 from vllm.v1.outputs import LogprobsLists
@@ -66,6 +67,7 @@ def _vllm_config(
         ),
         speculative_config=None,
         lora_config=None,
+        watermark_config=None,
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         scheduler_config=SimpleNamespace(
             async_scheduling=True,
@@ -1001,6 +1003,14 @@ class TestPlatformDiffusionConfig:
             MetalPlatform._check_diffusion_config(
                 _vllm_config(long_prefill_token_threshold=_CANVAS - 1)
             )
+
+    def test_rejects_watermarking(self) -> None:
+        """The denoising runner samples the canvas without the watermark."""
+        vllm_config = _vllm_config()
+        vllm_config.watermark_config = WatermarkConfig(key=0)
+
+        with pytest.raises(NotImplementedError, match="Watermarking.*diffusion"):
+            MetalPlatform._check_diffusion_config(vllm_config)
 
     def test_rejects_unsupported_diffusion_model_types(self) -> None:
         with pytest.raises(NotImplementedError, match="llada"):

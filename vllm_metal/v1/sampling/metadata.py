@@ -7,15 +7,20 @@
 #   * thinking_budget_state_holder is typed as the local ThinkingBudgetState
 #     protocol; the hook is kept (None today), so a future thinking-budget
 #     implementation only needs to satisfy the protocol.
+#   * watermark holds the rows the top-k/top-p sampler redraws keyed.
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
 from vllm_metal.v1.logits_processors import LogitsProcessors
 from vllm_metal.v1.sampling.thinking_budget import ThinkingBudgetState
+
+if TYPE_CHECKING:
+    from vllm_metal.v1.watermark import WatermarkRows
 
 
 @dataclass
@@ -60,3 +65,4 @@ class SamplingMetadata:
     # When non-None, use ``holder.has_tracked_requests()`` to see if this batch applies
     # thinking-token-budget logits (holder may exist with an empty tracking set).
     thinking_budget_state_holder: ThinkingBudgetState | None = None
+    watermark: WatermarkRows | None = None

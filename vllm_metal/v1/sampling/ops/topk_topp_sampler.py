@@ -7,12 +7,19 @@
 #   * only the PyTorch-native path, which is what Metal dispatches to (the
 #     CUDA / CPU / XPU / ROCm backends and the Triton warmup are omitted);
 #     forward_native is therefore bound directly as forward.
+#   * forward redraws watermarked rows from the filtered logits, as vLLM's
+#     GPUWatermarkSampler does after apply_top_k_top_p.
 """Top-k / top-p filtering followed by Gumbel-max random sampling."""
+
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
 from vllm.config.model import LogprobsMode
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+
+if TYPE_CHECKING:
+    from vllm_metal.v1.watermark import WatermarkRows
 
 
 class TopKTopPSampler(nn.Module):
@@ -37,6 +44,7 @@ class TopKTopPSampler(nn.Module):
         generators: dict[int, torch.Generator],
         k: torch.Tensor | None,
         p: torch.Tensor | None,
+        watermark: "WatermarkRows | None" = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """PyTorch-native implementation of top-k and top-p sampling.
 
@@ -49,10 +57,10 @@ class TopKTopPSampler(nn.Module):
         elif self.logprobs_mode == "processed_logprobs":
             logits_to_return = logits.log_softmax(dim=-1, dtype=torch.float32)
         probs = logits.softmax(dim=-1, dtype=torch.float32)
-        return (
-            random_sample(probs, generators, self.use_fp64_gumbel),
-            logits_to_return,
-        )
+        sampled = random_sample(probs, generators, self.use_fp64_gumbel)
+        if watermark is not None:
+            sampled = watermark.redraw(logits, sampled)
+        return sampled, logits_to_return
 
 
 def empty_exponential_noise_like(
