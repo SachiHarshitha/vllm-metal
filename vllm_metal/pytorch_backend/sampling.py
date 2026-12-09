@@ -115,9 +115,18 @@ _MAX_LOGPROB_CHUNK_ELEMENTS = 1 << 23
 @cache
 def _gumbel_kernel():
     library = _sampling_library()
-    # The shared shader accepts an optional candidate-to-vocabulary map.
+    # The shared shader accepts an optional candidate-to-vocabulary map and
+    # optional watermark contexts.
     unused_ids = torch.empty(1, dtype=torch.int32, device="mps")
-    return library, library.gumbel_sample, unused_ids
+    unused_contexts = torch.empty(1, dtype=torch.int32, device="mps")
+    unused_keyed = torch.empty(1, dtype=torch.bool, device="mps")
+    return (
+        library,
+        library.gumbel_sample_float,
+        unused_ids,
+        unused_contexts,
+        unused_keyed,
+    )
 
 
 def temperature(logits, stride, mapping, values, vocab_size, BLOCK_SIZE):
@@ -319,7 +328,7 @@ def gumbel_sample(
         logits = logits[:1].float().expand_as(logits)
     else:
         logits = logits.float()
-    _, kernel, unused_ids = _gumbel_kernel()
+    _, kernel, unused_ids, unused_contexts, unused_keyed = _gumbel_kernel()
     kernel(
         logits,
         expanded_idx_mapping.long().contiguous(),
@@ -334,6 +343,10 @@ def gumbel_sample(
         int(apply_temperature),
         unused_ids,
         0,
+        0,
+        (0, 0),
+        unused_contexts,
+        unused_keyed,
         threads=(256 * num_blocks, num_tokens, 1),
         group_size=(256, 1, 1),
     )

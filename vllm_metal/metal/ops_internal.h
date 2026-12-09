@@ -224,7 +224,9 @@ array mla_paged_attention_primitive_fn(
 
 array gumbel_sample_primitive_fn(
     const array& logits, const array& seeds, const array& positions,
-    const array& temperatures, const std::optional<array>& token_ids);
+    const array& temperatures, const std::optional<array>& token_ids,
+    const std::optional<array>& contexts, const std::optional<array>& keyed,
+    uint64_t watermark_key);
 
 array sampling_filter_primitive_fn(
     const array& logits, const array& temperatures, const array& top_k,

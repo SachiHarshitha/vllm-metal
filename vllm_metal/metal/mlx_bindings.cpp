@@ -206,8 +206,12 @@ NB_MODULE(_paged_ops, m) {
   m.def("gumbel_sample", &gumbel_sample_primitive_fn,
         nb::arg("logits"), nb::arg("seeds"), nb::arg("positions"),
         nb::arg("temperatures"), nb::arg("token_ids") = nb::none(),
+        nb::arg("contexts") = nb::none(), nb::arg("keyed") = nb::none(),
+        nb::arg("watermark_key") = 0,
         "Return one int64 token ID per row. Divide logits by each positive temperature. "
-        "Pass 1 for pre-scaled logits and 0 for greedy selection.");
+        "Pass 1 for pre-scaled logits and 0 for greedy selection. Rows flagged in "
+        "keyed draw vLLM's Philox watermark from watermark_key and their int32 "
+        "contexts instead of the seed and position.");
   m.def("gdn_conv1d_update", &gdn_conv1d_update_primitive_fn,
         nb::arg("x"), nb::arg("pool"), nb::arg("weight"), nb::arg("slots"),
         "Decode one token per distinct, valid slot. Rebind the returned pool "

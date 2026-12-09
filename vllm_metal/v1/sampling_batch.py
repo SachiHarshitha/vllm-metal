@@ -420,7 +420,7 @@ class SamplingBatch:
             values = cls._apply_min_p_mask(scaled, min_p)
             temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
         else:
-            values = logits_2d.astype(mx.float32)
+            values = logits_2d
         return get_ops().gumbel_sample(
             values,
             seeds,

@@ -116,4 +116,5 @@ vLLM-project Apache-2.0 sources. `pagedattention_nax.metal` adapts MLX's
 `steel_attention_nax` (MIT, © 2025 Apple Inc.).
 `gdn_recurrent_prefill.metal` adapts mlx-lm's packed recurrence layout
 (MIT, © 2025 Apple Inc.). `qsa_sparse_attention.metal` adapts mlx-vlm's indexed
-QSA kernel (MIT, © 2025 Prince Canuma).
+QSA kernel (MIT, © 2025 Prince Canuma). `sampling.metal` adapts vLLM's Murmur3
+Gumbel-max stream and its Philox watermark draw (Apache-2.0).
