@@ -112,6 +112,12 @@ class ContextWindows:
         end = len(token_ids)
         if end - self._prompt_len < self._width:
             return None
+        # Only the newest token may be pending; the newest window ends before it.
+        if token_ids[end - 2] < 0:
+            raise RuntimeError(
+                "A watermark window holds a pending token placeholder; the "
+                "decode pipeline and request history are out of sync."
+            )
         prefix = token_ids[end - self._width : end - 1]
         if not self._search_history:
             return prefix, []
@@ -163,8 +169,17 @@ class Watermark:
             search_history=self._search_history,
         )
 
-    def rows(self, states: Sequence[RequestState]) -> WatermarkRows | None:
-        """Keyed-draw inputs for ``states``, or ``None`` if none is marked."""
+    def rows(
+        self,
+        states: Sequence[RequestState],
+        last_tokens: mx.array | None = None,
+    ) -> WatermarkRows | None:
+        """Keyed-draw inputs for ``states``, or ``None`` if none is marked.
+
+        ``last_tokens`` (int32, one per row) gives each row's newest token
+        while it is still pending on the device; otherwise it is read from
+        ``token_ids``.
+        """
         if all(state.watermark is None for state in states):
             return None
         prefixes = np.full((len(states), self._width - 1), -1, dtype=np.int32)
@@ -179,12 +194,24 @@ class Watermark:
             prefixes[row], row_repeats = found
             marked[row] = True
             repeats.append(row_repeats)
+        host_contexts = prefixes
+        if last_tokens is None:
+            newest = np.array(
+                [[state.token_ids[-1]] for state in states], dtype=np.int32
+            )
+            host_contexts = np.concatenate([prefixes, newest], axis=1)
+            last_tokens = mx.array(newest[:, 0])
+        if (host_contexts[marked] < 0).any():
+            raise RuntimeError(
+                "A watermark context holds a pending token placeholder; the "
+                "decode pipeline and request history are out of sync."
+            )
         repeat_ids = np.full(
             (len(states), max(1, *map(len, repeats))), -1, dtype=np.int32
         )
         for row, row_repeats in enumerate(repeats):
             repeat_ids[row, : len(row_repeats)] = row_repeats
-        last = mx.array([[state.token_ids[-1]] for state in states], dtype=mx.int32)
+        last = last_tokens.astype(mx.int32)[:, None]
         repeated = mx.any(mx.array(repeat_ids) == last, axis=1)
         return WatermarkRows(
             contexts=mx.concatenate([mx.array(prefixes), last], axis=1),

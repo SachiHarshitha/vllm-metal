@@ -128,8 +128,6 @@ class SamplingShape:
 
     native_greedy: bool
     native_random: bool
-    # vLLM's watermark draw needs each row's context on the host.
-    watermarked: bool
 
     def block_reason(self) -> str | None:
         """First sampling fact that rules the pipeline out, or ``None``.
@@ -141,8 +139,6 @@ class SamplingShape:
         """
         if not (self.native_greedy or self.native_random):
             return "non-native sampling"
-        if self.watermarked:
-            return "watermarked request"
         return None
 
 

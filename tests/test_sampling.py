@@ -20,6 +20,7 @@ from tests.stub_runner import make_stub_runner
 from tests.test_native_sampling import vllm_watermark_tokens
 from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1 import sampling_batch
+from vllm_metal.v1.decode_pipeline import PENDING_TOKEN_PLACEHOLDER
 from vllm_metal.v1.logits_processors import LogitsProcessors
 from vllm_metal.v1.model_runner import (
     PrefillRequest,
@@ -1418,6 +1419,37 @@ class TestWatermarkSampling:
                 next_native_rng_key=lambda: mx.random.key(0),
                 output_lengths=[0],
             )
+
+    @pytest.mark.parametrize(
+        ("width", "pending", "device_token"),
+        [(4, 2, True), (1, 2, True), (4, 1, False)],
+        ids=["context-prefix", "newest-window", "host-newest-token"],
+    )
+    def test_rows_refuse_pending_placeholders(
+        self, width: int, pending: int, device_token: bool
+    ) -> None:
+        """Only the newest token may be pending, and only when the device
+        supplies it; any other placeholder would key or index a wrong context."""
+        watermark = Watermark(WatermarkConfig(key=7, context_width=width))
+        params = SamplingParams(temperature=1.0, watermarking=True)
+        state = RequestState([1, 2, 3, 4, 5, 6, 7], 2, params)
+        state.token_ids += [PENDING_TOKEN_PLACEHOLDER] * pending
+        state.watermark = watermark.track(params, 2)
+        last_tokens = mx.array([9], dtype=mx.int32) if device_token else None
+
+        with pytest.raises(RuntimeError, match="pending token placeholder"):
+            watermark.rows([state], last_tokens)
+
+    def test_rows_refuse_a_placeholder_early_in_the_context(self) -> None:
+        """lookup checks only the newest window's last token; rows checks the
+        whole context, so an earlier placeholder still raises."""
+        watermark = Watermark(WatermarkConfig(key=7, context_width=4))
+        params = SamplingParams(temperature=1.0, watermarking=True)
+        state = RequestState([1, 2, 3, 4, PENDING_TOKEN_PLACEHOLDER, 6, 7], 2, params)
+        state.watermark = watermark.track(params, 2)
+
+        with pytest.raises(RuntimeError, match="watermark context holds"):
+            watermark.rows([state], mx.array([9], dtype=mx.int32))
 
 
 class TestV1PenaltyTokenAccounting:
