@@ -75,6 +75,7 @@ pure decode retains its existing kernel. There is no separate packed user switch
 | `gdn_recurrent_decode.metal` | Lazy GDN decode: recurrent state update. |
 | `gdn_recurrent_prefill.metal` | Lazy GDN prefill: recurrent state updates over packed sequences. |
 | `gguf_raw_block.metal` | SIMD-cooperative GGUF Q2_K/Q3_K/Q6_K dequant, QMV, and MoE gather-QMV kernels. |
+| `sampling.metal` | Gumbel-max categorical draw in `sampling_kern.metallib`, one entry per logits dtype. Rows draw from a per-request or engine seed, or from vLLM's Philox watermark key and context. Adapted from vLLM. |
 | `sampling_filter.metal` | Shared temperature, top-k, min-p, and top-p filter in `sampling_kern.metallib`. MLX uses a native Primitive; MPS loads the same library. |
 
 ### D512 NAX prefill

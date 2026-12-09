@@ -5,10 +5,12 @@ import math
 from unittest.mock import Mock
 
 import mlx.core as mx
+import numpy as np
 import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+from vllm.v1.watermarking import GumbelWatermarker
 
 from tests.stub_runner import make_stub_runner
 from vllm_metal.metal import get_ops
@@ -890,3 +892,183 @@ def test_broadcast_logits_use_per_row_candidate_ids():
         mx.array([[1, 0, 2], [0, 2, 1]], dtype=mx.uint32),
     )
     assert tokens.tolist() == [0, 2]
+
+
+def _watermark_case(vocab_size: int, width: int, seed: int):
+    """Zero rows select by the PRF alone; the others add -inf, NaN and ties."""
+    rng = np.random.default_rng(seed)
+    logits = (rng.normal(size=(6, vocab_size)) * 3).astype(np.float32)
+    logits[:2] = 0.0
+    logits[2:5][rng.random((3, vocab_size)) < 0.5] = -np.inf
+    logits[2:5, 0] = 1.0
+    logits[4, 1] = 1.0
+    logits[5] = np.nan
+    logits[5, vocab_size // 2] = -1.0
+    contexts = rng.integers(0, 2**31 - 1, size=(6, width)).astype(np.int32)
+    return logits, contexts
+
+
+def vllm_watermark_tokens(key: int, logits, contexts) -> list[int]:
+    """vLLM's reference keyed draw, which its detector scores.
+
+    NaN logits count as -inf, as in vLLM's GPU kernel.
+    """
+    logits = torch.from_numpy(np.array(logits, dtype=np.float32))
+    contexts = torch.from_numpy(np.array(contexts, dtype=np.int64))
+    sample = GumbelWatermarker(key, contexts.shape[1]).sample(
+        logits.masked_fill(logits.isnan(), -math.inf), contexts
+    )
+    return sample.token_ids.tolist()
+
+
+@pytest.mark.parametrize("vocab_size", [7, 151_936])
+@pytest.mark.parametrize("width", [1, 4, 5, 16])
+@pytest.mark.parametrize("key", [0, 2**32, 2**64 - 1])
+def test_keyed_rows_match_vllm_watermarker(vocab_size, width, key):
+    """Keyed rows reproduce vLLM's watermark draw for the detector to find."""
+    logits, contexts = _watermark_case(vocab_size, width, seed=width)
+    rows = logits.shape[0]
+    tokens = get_ops().gumbel_sample(
+        mx.array(logits),
+        mx.arange(rows, dtype=mx.int64),
+        mx.arange(rows, dtype=mx.int64),
+        mx.ones(rows),
+        contexts=mx.array(contexts),
+        keyed=mx.ones(rows, dtype=mx.bool_),
+        watermark_key=key,
+    )
+    assert tokens.tolist() == vllm_watermark_tokens(key, logits, contexts)
+
+
+_KEYED = [True, False, True, False, True, True]
+_TEMPERATURES = [1.0, 0.8, 0.7, 1.5, 1.0, 1.0]
+_SEEDS = [3, 3, 3, 9, 3, 3]
+_POSITIONS = list(range(6))
+
+
+def _mixed_draw(logits, contexts, seeds, positions, token_ids=None) -> list[int]:
+    """Draw a batch whose ``_KEYED`` rows carry the watermark key 42."""
+    return (
+        get_ops()
+        .gumbel_sample(
+            logits,
+            mx.array(seeds, dtype=mx.int64),
+            mx.array(positions, dtype=mx.int64),
+            mx.array(_TEMPERATURES),
+            token_ids,
+            contexts=mx.array(contexts),
+            keyed=mx.array(_KEYED),
+            watermark_key=42,
+        )
+        .tolist()
+    )
+
+
+def test_mixed_batch_keys_only_flagged_rows():
+    """Flagged rows draw vLLM's watermark at their temperature; the others
+    keep their seeded stream, in the same dispatch."""
+    logits, contexts = _watermark_case(1025, 4, seed=7)
+
+    tokens = _mixed_draw(mx.array(logits), contexts, _SEEDS, _POSITIONS)
+
+    keyed = vllm_watermark_tokens(
+        42, logits / np.array(_TEMPERATURES)[:, None], contexts
+    )
+    seeded = (
+        get_ops()
+        .gumbel_sample(
+            mx.array(logits),
+            mx.array(_SEEDS, dtype=mx.int64),
+            mx.array(_POSITIONS, dtype=mx.int64),
+            mx.array(_TEMPERATURES),
+        )
+        .tolist()
+    )
+    assert tokens == [
+        k if flag else s for k, s, flag in zip(keyed, seeded, _KEYED, strict=True)
+    ]
+
+
+def test_keyed_rows_ignore_seed_and_position():
+    """The watermark depends on the key and context only."""
+    logits, contexts = _watermark_case(1025, 4, seed=7)
+
+    first = _mixed_draw(mx.array(logits), contexts, _SEEDS, _POSITIONS)
+    moved = _mixed_draw(
+        mx.array(logits),
+        contexts,
+        [seed * 5 for seed in _SEEDS],
+        [p + 10 for p in _POSITIONS],
+    )
+
+    assert [t for t, k in zip(moved, _KEYED, strict=True) if k] == [
+        t for t, k in zip(first, _KEYED, strict=True) if k
+    ]
+
+
+def test_keyed_rows_key_candidate_ids():
+    """Reordered candidates draw the same token IDs as vocabulary order."""
+    logits, contexts = _watermark_case(1025, 4, seed=7)
+    order = mx.argsort(mx.array(logits), axis=-1)[:, ::-1]
+    reordered = mx.take_along_axis(mx.array(logits), order, axis=-1)
+
+    tokens = _mixed_draw(
+        reordered, contexts, _SEEDS, _POSITIONS, order.astype(mx.uint32)
+    )
+
+    assert tokens == _mixed_draw(mx.array(logits), contexts, _SEEDS, _POSITIONS)
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_keyed_rows_draw_half_precision_logits(dtype):
+    """fp16 and bf16 logits draw as their float32 values, without a cast."""
+    logits, contexts = _watermark_case(1025, 4, seed=7)
+    rounded = mx.array(logits).astype(mx.bfloat16)
+
+    tokens = _mixed_draw(rounded.astype(dtype), contexts, _SEEDS, _POSITIONS)
+
+    assert tokens == _mixed_draw(
+        rounded.astype(mx.float32), contexts, _SEEDS, _POSITIONS
+    )
+
+
+@pytest.mark.parametrize(
+    ("inputs", "message"),
+    [
+        ({"logits": mx.zeros((2, 8), dtype=mx.int32)}, "fp16/bf16/fp32"),
+        ({"keyed": None}, "go together"),
+        ({"contexts": None}, "go together"),
+        ({"contexts": mx.zeros(2, dtype=mx.int32)}, "int32 .rows, context_width"),
+        ({"contexts": mx.zeros((3, 4), dtype=mx.int32)}, "int32 .rows, context_width"),
+        ({"contexts": mx.zeros((2, 0), dtype=mx.int32)}, "int32 .rows, context_width"),
+        ({"contexts": mx.zeros((2, 4), dtype=mx.int64)}, "int32 .rows, context_width"),
+        ({"keyed": mx.ones((2, 1), dtype=mx.bool_)}, "one bool keyed flag per row"),
+        ({"keyed": mx.ones(3, dtype=mx.bool_)}, "one bool keyed flag per row"),
+        ({"keyed": mx.ones(2, dtype=mx.int32)}, "one bool keyed flag per row"),
+    ],
+    ids=[
+        "int-logits",
+        "contexts-without-keyed",
+        "keyed-without-contexts",
+        "1d-contexts",
+        "contexts-row-count",
+        "empty-contexts",
+        "int64-contexts",
+        "2d-keyed",
+        "keyed-row-count",
+        "int-keyed",
+    ],
+)
+def test_malformed_watermark_inputs_raise(inputs, message):
+    """Watermark inputs the kernel would misread raise before dispatch."""
+    args = {
+        "logits": mx.zeros((2, 8)),
+        "seeds": mx.zeros(2, dtype=mx.int64),
+        "positions": mx.zeros(2, dtype=mx.int64),
+        "temperatures": mx.ones(2),
+        "contexts": mx.zeros((2, 4), dtype=mx.int32),
+        "keyed": mx.ones(2, dtype=mx.bool_),
+    } | inputs
+
+    with pytest.raises(ValueError, match=message):
+        get_ops().gumbel_sample(**args, watermark_key=1)
